@@ -1,6 +1,8 @@
-"""Hybrid actor / mode-conditioned Q critic; online-select, target-evaluate."""
+"""DDPG-DDQN for hybrid offloading and continuous resource control."""
+
 from collections import deque
 import copy
+
 import numpy as np
 import torch
 from torch import nn
@@ -8,112 +10,147 @@ from torch.nn import functional as F
 
 
 class Actor(nn.Module):
-    def __init__(self,s,n,h):
-        super().__init__(); self.net=nn.Sequential(nn.Linear(s,h),nn.ReLU(),nn.Linear(h,h),nn.ReLU(),nn.Linear(h,2*n+1),nn.Sigmoid())
-    def forward(self,s): return self.net(s)
+    def __init__(self, state_dim, nodes, hidden):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_dim, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU(),
+            nn.Linear(hidden, 2 * nodes + 1), nn.Sigmoid(),
+        )
+
+    def forward(self, state):
+        return self.net(state)
 
 
 class Critic(nn.Module):
-    def __init__(self,s,n,h):
+    def __init__(self, state_dim, nodes, hidden):
         super().__init__()
-        # Every power enters a smooth nonlinear action embedding. Squared
-        # features expose curvature without imposing a monotone power slope.
-        self.state_net=nn.Sequential(nn.Linear(s+3*n,h),nn.SiLU())
-        self.action_net=nn.Sequential(nn.Linear(2*(2*n+1),h),nn.SiLU())
-        self.value_net=nn.Sequential(nn.Linear(2*h,h),nn.SiLU(),nn.Linear(h,1))
+        self.state_net = nn.Sequential(nn.Linear(state_dim + 3 * nodes, hidden), nn.SiLU())
+        self.action_net = nn.Sequential(nn.Linear(2 * (2 * nodes + 1), hidden), nn.SiLU())
+        self.value_net = nn.Sequential(nn.Linear(2 * hidden, hidden), nn.SiLU(), nn.Linear(hidden, 1))
 
-    def forward(self,s,m,x):
-        context=self.state_net(torch.cat((s,F.one_hot(m,3).float().flatten(1)),1))
-        action=self.action_net(torch.cat((x,x.square()),1))
-        return self.value_net(torch.cat((context,action),1))
+    def forward(self, state, modes, controls):
+        encoded_modes = F.one_hot(modes, 3).float().flatten(1)
+        context = self.state_net(torch.cat((state, encoded_modes), dim=1))
+        action = self.action_net(torch.cat((controls, controls.square()), dim=1))
+        return self.value_net(torch.cat((context, action), dim=1))
 
 
 class Agent:
-    def __init__(self,env,seed=0,variant='hybrid'):
-        self.c=env.c; self.n=env.c['nodes']; self.variant=variant
-        self.rng=np.random.default_rng(seed); torch.manual_seed(seed)
-        h=self.c['hidden']; s=len(env.state())
-        self.actor=Actor(s,self.n,h); self.critic=Critic(s,self.n,h)
-        self.ta=copy.deepcopy(self.actor); self.tq=copy.deepcopy(self.critic)
-        self.ao=torch.optim.Adam(self.actor.parameters(),lr=self.c['actor_lr'])
-        self.qo=torch.optim.Adam(self.critic.parameters(),lr=self.c['critic_lr'])
-        self.buffer=deque(maxlen=self.c['buffer_size']); self.steps=0
+    def __init__(self, env, seed=0):
+        self.config = env.c
+        self.nodes = env.c["nodes"]
+        self.rng = np.random.default_rng(seed)
+        torch.manual_seed(seed)
+        hidden = self.config["hidden"]
+        state_dim = len(env.state())
+        self.actor = Actor(state_dim, self.nodes, hidden)
+        self.critic = Critic(state_dim, self.nodes, hidden)
+        self.target_actor = copy.deepcopy(self.actor)
+        self.target_critic = copy.deepcopy(self.critic)
+        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=self.config["actor_lr"])
+        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=self.config["critic_lr"])
+        self.buffer = deque(maxlen=self.config["buffer_size"])
+        self.steps = 0
 
-    def powers(self,s,target=False):
-        if self.variant=='fixed': return torch.full((len(s),2*self.n+1),0.5)
-        if self.variant=='maxpower': return torch.ones((len(s),2*self.n+1))
-        return (self.ta if target else self.actor)(s)
+    def select_modes(self, state, controls):
+        """Select a feasible mode vector in one coordinate sweep."""
+        mask = state[:, -3 * self.nodes:].reshape(len(state), self.nodes, 3) > 0.5
+        if not bool(mask.any(dim=2).all()):
+            raise ValueError("No feasible mode for a node")
 
-    def select(self,s,x,critic=None):
-        critic=critic or self.critic
-        m=torch.zeros((len(s),self.n),dtype=torch.long)
-        mask=s[:,-3*self.n:].reshape(len(s),self.n,3)>0.5
-        # One coordinate sweep matches Algorithm 1; approximate, not global argmax.
-        for node in range(self.n):
-            candidates=[]
+        modes = mask.long().argmax(dim=2)
+        for node in range(self.nodes):
+            scores = []
             for mode in range(3):
-                candidate=m.clone(); candidate[:,node]=mode
-                value=critic(s,candidate,x).squeeze(1)
-                candidates.append(value.masked_fill(~mask[:,node,mode],-1e9))
-            m[:,node]=torch.stack(candidates,1).argmax(1)
-        return m
-
-    def act(self,state,evaluate=False):
-        with torch.no_grad():
-            s=torch.from_numpy(state).unsqueeze(0); x=self.powers(s)
-            if not evaluate and self.variant not in ('fixed','maxpower'):
-                x=(x+torch.from_numpy(self.rng.normal(0,self.c['noise'],x.shape).astype(np.float32))).clamp(0,1)
-                # Cover the feasible edge-power interval during training. The
-                # previous actor saturated at zero, leaving its critic with
-                # too few high-power transitions to learn the delay tradeoff.
-                progress=min(1.,self.steps/self.c.get('edge_explore_decay_steps',20000))
-                p=self.c.get('edge_explore_start',.3)*(1-progress)+self.c.get('edge_explore_finish',.05)*progress
-                if self.rng.random()<p:
-                    x[0,-1]=float(self.rng.uniform(0,1))
-            m=self.select(s,x).numpy()[0]
-            if not evaluate:
-                eps=max(self.c.get('epsilon_finish',.05),self.c.get('epsilon_start',1.)-
-                    self.steps/self.c.get('epsilon_decay_steps',20000))
-                mask=self.rng.random(self.n)<eps
-                feasible=state[-3*self.n:].reshape(self.n,3)>0.5
-                for node in np.flatnonzero(mask): m[node]=self.rng.choice(np.flatnonzero(feasible[node]))
-                self.steps+=1
-            return m,x.numpy()[0]
-
-    def learn(self,transition):
-        self.buffer.append(transition)
-        b=self.c['batch_size']
-        if len(self.buffer)<b: return None
-        samples=[self.buffer[i] for i in self.rng.choice(len(self.buffer),b,replace=False)]
-        s,m,x,r,ns,d=zip(*samples)
-        s=torch.tensor(np.array(s)); ns=torch.tensor(np.array(ns)); m=torch.tensor(np.array(m),dtype=torch.long)
-        x=torch.tensor(np.array(x),dtype=torch.float32); r=torch.tensor(r,dtype=torch.float32).unsqueeze(1)
-        done=torch.tensor(d,dtype=torch.float32).unsqueeze(1)
-        target=self.td_target(ns,r,done)
-        loss=F.mse_loss(self.critic(s,m,x),target)
-        self.qo.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(self.critic.parameters(),10); self.qo.step()
-        if self.variant not in ('fixed','maxpower'):
-            for p in self.critic.parameters(): p.requires_grad_(False)
-            ax=self.actor(s)
-            with torch.no_grad(): am=self.select(s,ax.detach())
-            aloss=-self.critic(s,am,ax).mean()
-            self.ao.zero_grad(); aloss.backward(); nn.utils.clip_grad_norm_(self.actor.parameters(),10); self.ao.step()
-            for p in self.critic.parameters(): p.requires_grad_(True)
-        with torch.no_grad():
-            for online,targetnet in ((self.actor,self.ta),(self.critic,self.tq)):
-                for p,q in zip(online.parameters(),targetnet.parameters()): q.lerp_(p,self.c['tau'])
-        if not torch.isfinite(loss): raise FloatingPointError('Nonfinite loss')
-        return float(loss.detach())
+                allowed = mask[:, node, mode]
+                candidate = modes.clone()
+                candidate[:, node] = torch.where(allowed, mode, modes[:, node])
+                value = self.critic(state, candidate, controls).squeeze(1)
+                scores.append(value.masked_fill(~allowed, -torch.inf))
+            modes[:, node] = torch.stack(scores, dim=1).argmax(dim=1)
+        return modes
 
     @torch.no_grad()
-    def td_target(self,ns,r,done):
-        if self.variant=='singleq':
-            nx=self.powers(ns,True); nm=self.select(ns,nx,self.tq)
-        else:
-            nm=self.select(ns,self.powers(ns)); nx=self.powers(ns,True)
-        return r+self.c['gamma']*(1-done)*self.tq(ns,nm,nx)
+    def act(self, state, evaluate=False):
+        state_tensor = torch.from_numpy(state).unsqueeze(0)
+        controls = self.actor(state_tensor)
+        if not evaluate:
+            noise = self.rng.normal(0, self.config["noise"], controls.shape).astype(np.float32)
+            controls = (controls + torch.from_numpy(noise)).clamp(0, 1)
 
-    def save(self,path):
-        torch.save({'actor':self.actor.state_dict(),'critic':self.critic.state_dict(),
-            'target_actor':self.ta.state_dict(),'target_critic':self.tq.state_dict(),
-            'config':self.c,'variant':self.variant},path)
+            # Explore the full range of the shared edge control during training.
+            progress = min(1.0, self.steps / self.config["edge_explore_decay_steps"])
+            start = self.config["edge_explore_start"]
+            finish = self.config["edge_explore_finish"]
+            probability = start * (1 - progress) + finish * progress
+            if self.rng.random() < probability:
+                controls[0, -1] = float(self.rng.uniform(0, 1))
+
+        modes = self.select_modes(state_tensor, controls).numpy()[0]
+        if not evaluate:
+            epsilon = max(
+                self.config.get("epsilon_finish", 0.05),
+                self.config.get("epsilon_start", 1.0)
+                - self.steps / self.config.get("epsilon_decay_steps", 20000),
+            )
+            explore = self.rng.random(self.nodes) < epsilon
+            feasible = state[-3 * self.nodes:].reshape(self.nodes, 3) > 0.5
+            for node in np.flatnonzero(explore):
+                modes[node] = self.rng.choice(np.flatnonzero(feasible[node]))
+            self.steps += 1
+        return modes, controls.numpy()[0]
+
+    @torch.no_grad()
+    def td_target(self, next_state, reward, done):
+        controls = self.target_actor(next_state)
+        modes = self.select_modes(next_state, controls)
+        next_value = self.target_critic(next_state, modes, controls)
+        return reward + self.config["gamma"] * (1 - done) * next_value
+
+    def learn(self, transition):
+        self.buffer.append(transition)
+        batch_size = self.config["batch_size"]
+        if len(self.buffer) < batch_size:
+            return None
+
+        indices = self.rng.choice(len(self.buffer), batch_size, replace=False)
+        samples = [self.buffer[index] for index in indices]
+        state, modes, controls, reward, next_state, done = zip(*samples)
+        state = torch.tensor(np.array(state))
+        modes = torch.tensor(np.array(modes), dtype=torch.long)
+        controls = torch.tensor(np.array(controls), dtype=torch.float32)
+        reward = torch.tensor(reward, dtype=torch.float32).unsqueeze(1)
+        next_state = torch.tensor(np.array(next_state))
+        done = torch.tensor(done, dtype=torch.float32).unsqueeze(1)
+
+        target = self.td_target(next_state, reward, done)
+        critic_loss = F.mse_loss(self.critic(state, modes, controls), target)
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        nn.utils.clip_grad_norm_(self.critic.parameters(), 10)
+        self.critic_optimizer.step()
+
+        for param in self.critic.parameters():
+            param.requires_grad_(False)
+        actor_controls = self.actor(state)
+        with torch.no_grad():
+            actor_modes = self.select_modes(state, actor_controls.detach())
+        actor_loss = -self.critic(state, actor_modes, actor_controls).mean()
+        self.actor_optimizer.zero_grad()
+        actor_loss.backward()
+        nn.utils.clip_grad_norm_(self.actor.parameters(), 10)
+        self.actor_optimizer.step()
+        for param in self.critic.parameters():
+            param.requires_grad_(True)
+
+        with torch.no_grad():
+            for online, target_network in (
+                (self.actor, self.target_actor), (self.critic, self.target_critic),
+            ):
+                for online_param, target_param in zip(online.parameters(), target_network.parameters()):
+                    target_param.lerp_(online_param, self.config["tau"])
+
+        if not torch.isfinite(critic_loss):
+            raise FloatingPointError("Nonfinite loss")
+        return float(critic_loss.detach())
